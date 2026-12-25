@@ -7,6 +7,18 @@
 
 import { readFileSync } from "node:fs";
 import { Elysia } from "elysia";
+import {
+  cliFailureMessage,
+  cliVersion,
+  hostEnv,
+  installNpmCli,
+  prereqInstallResult,
+  resolveCli,
+  runCliPrompt,
+  type CliErrorHint,
+  type InstallOutcome,
+  type VendorCliEnv,
+} from "./vendor-cli.js";
 import type {
   HostServices,
   VibePlugin,
@@ -37,6 +49,8 @@ interface AISessionConfig {
   systemPrompt?: string;
   workingDirectory?: string;
   providerConfig?: Record<string, unknown>;
+  /** Autonomy level chosen in the app (plan, acceptEdits, fullAuto). */
+  permissionMode?: "plan" | "acceptEdits" | "fullAuto";
 }
 
 interface AISession {
@@ -138,7 +152,7 @@ interface LogIngester {
 // ── Provider Implementation ──────────────────────────────────────────────
 
 const PROVIDER_NAME = "copilot";
-const CLI_COMMAND = "gh";
+const CLI_COMMAND = "copilot";
 /**
  * Resolve CLI binary path with platform-correct extension.
  * On Windows, Bun.spawn calls CreateProcess directly (no PATHEXT), so a bare
@@ -148,21 +162,21 @@ function platformExeName(base: string): string {
   return process.platform === "win32" ? `${base}.exe` : base;
 }
 
-function resolveCliBin(): string {
-  const found =
-    typeof Bun !== "undefined" && typeof Bun.which === "function"
-      ? Bun.which(CLI_COMMAND, { PATH: process.env.PATH })
-      : null;
-  if (found) return found;
-  return platformExeName(CLI_COMMAND);
+/**
+ * Resolved on every use, not once at load: a CLI installed by
+ * `/prereqs/install` (often into `~/.bun/bin`, which may not be on the
+ * agent's PATH) is found without a restart (BOFF-33913).
+ */
+function cliBin(): string {
+  return resolveCli(CLI_COMMAND) ?? platformExeName(CLI_COMMAND);
 }
-const CLI_BIN = resolveCliBin();
 
 const DISPLAY = "GitHub Copilot";
 const API_PREFIX = `/api/ai-${PROVIDER_NAME}`;
 const SUPPORTED_MODES: ProviderMode[] = ["cli"];
-const PREREQ_NAME = "gh-copilot";
-const CLI_INSTALL_COMMAND = ["gh", "extension", "install", "github/gh-copilot"];
+/** npm package of the GitHub Copilot CLI. */
+const CLI_NPM_PACKAGE = "@github/copilot";
+const CLI_INSTALL_KIND = "npm" as const;
 
 interface ManagedSession {
   id: string;
@@ -263,19 +277,24 @@ class ProviderImpl implements AIAgentProvider {
 
     try {
       const args = CLI_ARGS_FN(session.config, fullPrompt);
-      const proc = Bun.spawn([CLI_BIN, ...args], {
-        stdout: "pipe",
-        stderr: "pipe",
+      const result = await runCliPrompt([cliBin(), ...args], {
         cwd: session.config.workingDirectory || process.cwd(),
-        timeout: 300_000,
+        timeoutMs: PROMPT_TIMEOUT_MS,
       });
-      const stdout = await new Response(proc.stdout).text();
-      const stderr = await new Response(proc.stderr).text();
-      const exitCode = await proc.exited;
+      const { stdout, stderr, exitCode } = result;
       const durationMs = Date.now() - startTime;
 
-      if (exitCode !== 0 && !stdout)
-        throw new Error(`${DISPLAY} exited with code ${exitCode}: ${stderr}`);
+      // A non-zero exit is an error even when the CLI printed something:
+      // sign-in and setup failures used to come back as the model's answer.
+      if (exitCode !== 0 || result.timedOut)
+        throw new Error(
+          cliFailureMessage(
+            DISPLAY,
+            result,
+            CLI_ERROR_HINTS,
+            PROMPT_TIMEOUT_MS,
+          ),
+        );
       const content = stdout.trim() || stderr.trim();
       const inputTokens = Math.ceil(fullPrompt.length / 4);
       const outputTokens = Math.ceil(content.length / 4);
@@ -363,7 +382,7 @@ class ProviderImpl implements AIAgentProvider {
     const version = getCliVersion();
     return version
       ? { ok: true, message: `${DISPLAY} ${version}` }
-      : { ok: false, message: `${DISPLAY} GitHub CLI extension not available` };
+      : { ok: false, message: `${DISPLAY} (copilot) not installed` };
   }
 
   getCapabilities() {
@@ -387,6 +406,13 @@ class ProviderImpl implements AIAgentProvider {
   getPrereqApiPrefix(): string {
     return API_PREFIX;
   }
+  getSupportedPermissionModes(): Array<"plan" | "acceptEdits" | "fullAuto"> {
+    return ["plan", "acceptEdits", "fullAuto"];
+  }
+
+  async getReadiness() {
+    return providerReadiness();
+  }
   getMode(): ProviderMode {
     return "cli";
   }
@@ -397,78 +423,135 @@ class ProviderImpl implements AIAgentProvider {
 
 // ── CLI Args Builder ─────────────────────────────────────────────────────
 
-function CLI_ARGS_FN(_config: AISessionConfig, prompt: string): string[] {
-  return ["copilot", "explain", prompt];
+/**
+ * GitHub Copilot CLI (`copilot`, npm @github/copilot) in prompt mode. The
+ * old `gh copilot explain` extension is retired. Prompt mode needs tools
+ * allowed up front; `--deny-tool` wins over `--allow-all-tools`, so plan
+ * mode may read but not write or run commands, and the default mode may
+ * edit files but not run shell commands.
+ */
+export function CLI_ARGS_FN(config: AISessionConfig, prompt: string): string[] {
+  const mode = config.permissionMode ?? "acceptEdits";
+  const deny =
+    mode === "plan"
+      ? ["--deny-tool", "shell", "--deny-tool", "write"]
+      : mode === "acceptEdits"
+        ? ["--deny-tool", "shell"]
+        : [];
+  return [
+    "-p",
+    prompt,
+    "-s",
+    ...(config.model ? ["--model", config.model] : []),
+    "--allow-all-tools",
+    ...deny,
+  ];
 }
+
+/** Longest a one-shot prompt may run before it is stopped. */
+const PROMPT_TIMEOUT_MS = 300_000;
+
+/** Known failure causes and what the user should do (BOFF-33913). */
+const CLI_ERROR_HINTS: CliErrorHint[] = [
+  {
+    match: /authenticate|\/login|GH_TOKEN|GITHUB_TOKEN|not logged in/i,
+    nextStep:
+      "Run `copilot` in a terminal and use /login, or give the agent COPILOT_GITHUB_TOKEN (a GitHub token with Copilot access).",
+  },
+  {
+    match: /no copilot (access|subscription|license)|not (enabled|entitled)/i,
+    nextStep:
+      "This GitHub account has no Copilot access: enable Copilot for it on github.com, then try again.",
+  },
+];
+
+/** How to install the CLI by hand. */
+const INSTALL_HINT =
+  "npm install -g @github/copilot   (needs Node.js 22 or newer; or: bun add -g @github/copilot)";
 
 // ── Plugin Export ────────────────────────────────────────────────────────
 
 function getCliVersion(): string | null {
-  try {
-    const proc = Bun.spawnSync([CLI_BIN, "copilot", "--help"], {
-      timeout: 5000,
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    if (proc.exitCode === 0)
-      return proc.stdout.toString().trim().split(/\r?\n/)[0] || "gh copilot";
-  } catch {
-    // Binary or extension not found.
-  }
-  return null;
+  return cliVersion(CLI_COMMAND);
 }
 
-function createPrereqsRoutes() {
+/**
+ * Install/readiness state for the provider picker and `vibe ai list`
+ * (BOFF-33913). Only checks the CLI; sign-in problems surface as errors with
+ * the next step when a prompt is sent.
+ */
+export function providerReadiness(host: VendorCliEnv = hostEnv()): {
+  installed: boolean;
+  ready: boolean;
+  version?: string;
+  message: string;
+  nextStep?: string;
+} {
+  const bin = resolveCli(CLI_COMMAND, host);
+  if (!bin) {
+    return {
+      installed: false,
+      ready: false,
+      message: `${DISPLAY} CLI (${CLI_COMMAND}) not found on PATH or in ~/.bun/bin.`,
+      nextStep: `Run \`vibe ai install ${PROVIDER_NAME}\` (or Plugins > ${DISPLAY} > Prerequisites). By hand: ${INSTALL_HINT}`,
+    };
+  }
+  const version = cliVersion(CLI_COMMAND, host);
+  if (!version) {
+    return {
+      installed: true,
+      ready: false,
+      message: `${DISPLAY} is installed at ${bin} but \`${CLI_COMMAND} --version\` failed.`,
+      nextStep:
+        "The Copilot CLI runs on Node.js: install Node.js 22 or newer, then check again.",
+    };
+  }
+  return {
+    installed: true,
+    ready: true,
+    version,
+    message: `${DISPLAY} ${version}`,
+  };
+}
+
+function installCli(): InstallOutcome {
+  return installNpmCli(CLI_NPM_PACKAGE);
+}
+
+export function createPrereqsRoutes(
+  install: () => InstallOutcome | Promise<InstallOutcome> = installCli,
+  version: () => string | null = getCliVersion,
+) {
   return new Elysia({ prefix: "/prereqs" })
     .get("/status", () => {
-      const version = getCliVersion();
+      const found = version();
       return {
-        satisfied: Boolean(version),
-        missing: version
+        satisfied: Boolean(found),
+        missing: found
           ? []
           : [
               {
-                name: PREREQ_NAME,
-                kind: "manual" as const,
+                name: CLI_COMMAND,
+                kind: CLI_INSTALL_KIND,
                 requiresSudo: false,
-                description: `${DISPLAY} GitHub CLI extension for CLI mode`,
+                description: `${DISPLAY} CLI. By hand: ${INSTALL_HINT}`,
               },
             ],
       };
     })
-    .post("/install", () => {
-      if (getCliVersion())
-        return {
-          ok: true,
-          installed: [PREREQ_NAME],
-          pendingSudo: [],
-          errors: [],
-        };
-      const proc = Bun.spawnSync(CLI_INSTALL_COMMAND, {
-        timeout: 120_000,
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      if (proc.exitCode === 0)
-        return {
-          ok: true,
-          installed: [PREREQ_NAME],
-          pendingSudo: [],
-          errors: [],
-        };
-      return {
-        ok: false,
-        installed: [],
-        pendingSudo: [],
-        errors: [
-          {
-            name: PREREQ_NAME,
-            message:
-              proc.stderr.toString().trim() ||
-              `Run manually: ${CLI_INSTALL_COMMAND.join(" ")}`,
-          },
-        ],
-      };
+    .post("/install", async () => {
+      if (version())
+        return prereqInstallResult(CLI_COMMAND, { ok: true, message: "" });
+      const outcome = await install();
+      if (outcome.ok && !version()) {
+        return prereqInstallResult(CLI_COMMAND, {
+          ok: false,
+          message: `${outcome.message} finished, but the ${CLI_COMMAND} command is still not found.`,
+          manual:
+            "add the folder it was installed to (for Bun: ~/.bun/bin) to PATH, then restart the agent with `vibe restart`",
+        });
+      }
+      return prereqInstallResult(CLI_COMMAND, outcome);
     });
 }
 
@@ -531,8 +614,8 @@ export const createPlugin = (_ctx: ProfileContext): CopilotVibePlugin => {
     apiPrefix: API_PREFIX,
     prerequisites: [
       {
-        name: PREREQ_NAME,
-        kind: "manual",
+        name: CLI_COMMAND,
+        kind: CLI_INSTALL_KIND,
         requiresSudo: false,
       },
     ],
