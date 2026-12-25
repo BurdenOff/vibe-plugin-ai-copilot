@@ -9,12 +9,14 @@ import { readFileSync } from "node:fs";
 import { Elysia } from "elysia";
 import {
   cliFailureMessage,
-  cliVersion,
+  cliLaunch,
+  commandVersion,
   hostEnv,
   installNpmCli,
   prereqInstallResult,
   resolveCli,
   runCliPrompt,
+  shortVersion,
   type CliErrorHint,
   type InstallOutcome,
   type VendorCliEnv,
@@ -163,12 +165,20 @@ function platformExeName(base: string): string {
 }
 
 /**
+ * The Copilot CLI is a Node.js program that needs Node.js 22. Where Node.js is missing or older than this, the
+ * script runs on the agent's Bun (Linux and macOS; Bun's shim does it on
+ * Windows).
+ */
+const MIN_NODE: [number, number] = [22, 0];
+
+/**
  * Resolved on every use, not once at load: a CLI installed by
  * `/prereqs/install` (often into `~/.bun/bin`, which may not be on the
  * agent's PATH) is found without a restart (BOFF-33913).
  */
-function cliBin(): string {
-  return resolveCli(CLI_COMMAND) ?? platformExeName(CLI_COMMAND);
+async function cliCommand(): Promise<string[]> {
+  const launch = await cliLaunch(CLI_COMMAND, hostEnv(), { minNode: MIN_NODE });
+  return launch?.argv ?? [platformExeName(CLI_COMMAND)];
 }
 
 const DISPLAY = "GitHub Copilot";
@@ -277,7 +287,7 @@ class ProviderImpl implements AIAgentProvider {
 
     try {
       const args = CLI_ARGS_FN(session.config, fullPrompt);
-      const result = await runCliPrompt([cliBin(), ...args], {
+      const result = await runCliPrompt([...(await cliCommand()), ...args], {
         cwd: session.config.workingDirectory || process.cwd(),
         timeoutMs: PROMPT_TIMEOUT_MS,
       });
@@ -475,8 +485,9 @@ const INSTALL_HINT =
 
 // ── Plugin Export ────────────────────────────────────────────────────────
 
-function getCliVersion(): Promise<string | null> {
-  return cliVersion(CLI_COMMAND);
+async function getCliVersion(): Promise<string | null> {
+  const launch = await cliLaunch(CLI_COMMAND, hostEnv(), { minNode: MIN_NODE });
+  return launch ? commandVersion(launch.argv) : null;
 }
 
 /**
@@ -502,21 +513,27 @@ export async function providerReadiness(
       nextStep: `Run \`vibe ai install ${PROVIDER_NAME}\` (or Plugins > ${DISPLAY} > Prerequisites). By hand: ${INSTALL_HINT}`,
     };
   }
-  const version = await cliVersion(CLI_COMMAND, host);
+  const launch = (await cliLaunch(CLI_COMMAND, host, {
+    minNode: MIN_NODE,
+  })) ?? {
+    argv: [bin],
+    viaBun: false,
+  };
+  const version = await commandVersion(launch.argv, host);
   if (!version) {
     return {
       installed: true,
       ready: false,
-      message: `${DISPLAY} is installed at ${bin} but \`${CLI_COMMAND} --version\` failed.`,
+      message: `${DISPLAY} is installed at ${bin} but \`${CLI_COMMAND} --version\` failed${launch.viaBun ? " (also on the agent's Bun)" : ""}.`,
       nextStep:
-        "The Copilot CLI runs on Node.js: install Node.js 22 or newer, then check again.",
+        "Reinstall it with `vibe ai install copilot`. If it still fails, install Node.js 22 or newer (the Copilot CLI is a Node.js program) and press Check again.",
     };
   }
   return {
     installed: true,
     ready: true,
     version,
-    message: `${DISPLAY} ${version}`,
+    message: `${DISPLAY} ${shortVersion(version)}${launch.viaBun ? " (runs on the agent's Bun: Node.js 22 or newer was not found)" : ""}`,
   };
 }
 
