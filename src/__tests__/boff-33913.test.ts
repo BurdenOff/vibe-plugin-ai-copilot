@@ -105,20 +105,20 @@ describe("copilot CLI arguments (BOFF-33913)", () => {
 });
 
 describe("copilot readiness", () => {
-  it("is ready when the CLI runs", () => {
+  it("is ready when the CLI runs", async () => {
     expect(
-      providerReadiness(host("GitHub Copilot CLI 1.0.129.")),
+      await providerReadiness(host("GitHub Copilot CLI 1.0.129.")),
     ).toMatchObject({
       installed: true,
       ready: true,
     });
   });
 
-  it("names the install step when the CLI is missing or broken", () => {
-    const missing = providerReadiness(host(null, false));
+  it("names the install step when the CLI is missing or broken", async () => {
+    const missing = await providerReadiness(host(null, false));
     expect(missing.installed).toBe(false);
     expect(missing.nextStep).toContain("vibe ai install copilot");
-    const broken = providerReadiness(host(null));
+    const broken = await providerReadiness(host(null));
     expect(broken).toMatchObject({ installed: true, ready: false });
     expect(broken.nextStep).toBeTruthy();
   });
