@@ -463,6 +463,10 @@ const CLI_ERROR_HINTS: CliErrorHint[] = [
     nextStep:
       "This GitHub account has no Copilot access: enable Copilot for it on github.com, then try again.",
   },
+  {
+    match: /could not be started|not found in \$PATH|ENOENT/i,
+    nextStep: `Install it with \`vibe ai install ${PROVIDER_NAME}\` (or Plugins > ${DISPLAY} > Prerequisites).`,
+  },
 ];
 
 /** How to install the CLI by hand. */
