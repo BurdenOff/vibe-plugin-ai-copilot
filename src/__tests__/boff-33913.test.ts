@@ -6,6 +6,7 @@ import {
   CLI_ARGS_FN,
   createPlugin,
   createPrereqsRoutes,
+  copilotSignInSource,
   providerReadiness,
 } from "../index.js";
 import type { VendorCliEnv } from "../vendor-cli.js";
@@ -15,7 +16,7 @@ const BIN = "/usr/bin/copilot";
 function host(version: string | null, present = true): VendorCliEnv {
   return {
     platform: "linux",
-    env: { PATH: "/usr/bin" },
+    env: { PATH: "/usr/bin", COPILOT_GITHUB_TOKEN: "test-token" },
     home: "/home/u",
     execPath: "/usr/bin/bun",
     exists: (p) => present && p === BIN,
@@ -146,6 +147,79 @@ describe("copilot readiness", () => {
     const broken = await providerReadiness(host(null));
     expect(broken).toMatchObject({ installed: true, ready: false });
     expect(broken.nextStep).toBeTruthy();
+  });
+});
+
+describe("copilot sign-in readiness", () => {
+  const signedOut = (
+    env: Record<string, string> = {},
+    files: Record<string, string> = {},
+    platform: NodeJS.Platform = "linux",
+  ): VendorCliEnv => ({
+    ...host("GitHub Copilot CLI 1.0.129."),
+    platform,
+    env: { PATH: "/usr/bin", ...env },
+    readText: (p) => files[p] ?? null,
+  });
+
+  it("is not ready without a GitHub sign-in, and says how to sign in", async () => {
+    const r = await providerReadiness(signedOut());
+    expect(r).toMatchObject({ installed: true, ready: false });
+    expect(r.message).toBe(
+      "GitHub Copilot 1.0.129 is installed but not signed in to GitHub.",
+    );
+    expect(r.nextStep).toContain("/login");
+  });
+
+  it("finds tokens, the Copilot /login record and gh's sign-in", () => {
+    expect(copilotSignInSource(signedOut())).toBeNull();
+    expect(copilotSignInSource(signedOut({ GH_TOKEN: "t" }))).toBe("GH_TOKEN");
+    const config = "/home/u/.copilot/config.json";
+    expect(
+      copilotSignInSource(
+        signedOut(
+          {},
+          {
+            [config]:
+              '{"last_logged_in_user":{"host":"https://github.com","login":"u"}}',
+          },
+        ),
+      ),
+    ).toBe(config);
+    expect(
+      copilotSignInSource(
+        signedOut({}, { [config]: '{"logged_in_users":[]}' }),
+      ),
+    ).toBeNull();
+    expect(copilotSignInSource(signedOut({}, { [config]: "{bad" }))).toBeNull();
+    expect(
+      copilotSignInSource(
+        signedOut(
+          { COPILOT_HOME: "/c" },
+          { "/c/config.json": '{"logged_in_users":[{"login":"u"}]}' },
+        ),
+      ),
+    ).toBe("/c/config.json");
+    const gh = "/home/u/.config/gh/hosts.yml";
+    expect(
+      copilotSignInSource(
+        signedOut(
+          {},
+          { [gh]: "github.com:\n    user: u\n    git_protocol: https\n" },
+        ),
+      ),
+    ).toBe(gh);
+    expect(copilotSignInSource(signedOut({}, { [gh]: "" }))).toBeNull();
+    const winGh = join("C:/Users/u/AppData/Roaming", "GitHub CLI", "hosts.yml");
+    expect(
+      copilotSignInSource(
+        signedOut(
+          { APPDATA: "C:/Users/u/AppData/Roaming" },
+          { [winGh]: "github.com:\n    oauth_token: gho_x\n" },
+          "win32",
+        ),
+      ),
+    ).toBe(winGh);
   });
 });
 
