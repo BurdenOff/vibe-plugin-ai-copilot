@@ -6,6 +6,7 @@
  */
 
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { Elysia } from "elysia";
 import {
   cliFailureMessage,
@@ -461,12 +462,14 @@ export function CLI_ARGS_FN(config: AISessionConfig, prompt: string): string[] {
 /** Longest a one-shot prompt may run before it is stopped. */
 const PROMPT_TIMEOUT_MS = 300_000;
 
+const SIGN_IN_STEP =
+  "Run `copilot` in a terminal and use /login, or give the agent COPILOT_GITHUB_TOKEN (a GitHub token with Copilot access).";
+
 /** Known failure causes and what the user should do (BOFF-33913). */
 const CLI_ERROR_HINTS: CliErrorHint[] = [
   {
     match: /authenticate|\/login|GH_TOKEN|GITHUB_TOKEN|not logged in/i,
-    nextStep:
-      "Run `copilot` in a terminal and use /login, or give the agent COPILOT_GITHUB_TOKEN (a GitHub token with Copilot access).",
+    nextStep: SIGN_IN_STEP,
   },
   {
     match: /no copilot (access|subscription|license)|not (enabled|entitled)/i,
@@ -490,10 +493,69 @@ async function getCliVersion(): Promise<string | null> {
   return launch ? commandVersion(launch.argv) : null;
 }
 
+/** Tokens the Copilot CLI signs in with, in its own order. */
+const COPILOT_TOKEN_ENV = ["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"];
+
+function copilotConfigSignedIn(text: string | null): boolean {
+  if (!text) return false;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (!parsed || typeof parsed !== "object") return false;
+    const config = parsed as {
+      logged_in_users?: unknown;
+      last_logged_in_user?: unknown;
+    };
+    return (
+      (Array.isArray(config.logged_in_users) &&
+        config.logged_in_users.length > 0) ||
+      (Boolean(config.last_logged_in_user) &&
+        typeof config.last_logged_in_user === "object")
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** The GitHub CLI's hosts file, which the Copilot CLI also signs in from. */
+function ghHostsFile(host: VendorCliEnv): string {
+  const env = host.env;
+  if (env.GH_CONFIG_DIR?.trim())
+    return join(env.GH_CONFIG_DIR.trim(), "hosts.yml");
+  if (host.platform === "win32" && env.APPDATA?.trim()) {
+    return join(env.APPDATA.trim(), "GitHub CLI", "hosts.yml");
+  }
+  return join(
+    env.XDG_CONFIG_HOME?.trim() || join(host.home, ".config"),
+    "gh",
+    "hosts.yml",
+  );
+}
+
+/**
+ * Where the Copilot CLI would find a GitHub sign-in, or null when it has none
+ * and every prompt would stop with "No authentication information found".
+ * It signs in from COPILOT_GITHUB_TOKEN, GH_TOKEN or GITHUB_TOKEN, from its
+ * own /login (recorded in config.json in ~/.copilot or COPILOT_HOME; the
+ * token itself may sit in the system keychain), or from `gh auth login`.
+ */
+export function copilotSignInSource(host: VendorCliEnv): string | null {
+  for (const key of COPILOT_TOKEN_ENV) {
+    if (host.env[key]?.trim()) return key;
+  }
+  const read = host.readText ?? (() => null);
+  const config = join(
+    host.env.COPILOT_HOME?.trim() || join(host.home, ".copilot"),
+    "config.json",
+  );
+  if (copilotConfigSignedIn(read(config))) return config;
+  const hosts = ghHostsFile(host);
+  if (/^\s+(user|oauth_token):\s*\S/m.test(read(hosts) ?? "")) return hosts;
+  return null;
+}
+
 /**
  * Install/readiness state for the provider picker and `vibe ai list`
- * (BOFF-33913). Only checks the CLI; sign-in problems surface as errors with
- * the next step when a prompt is sent.
+ * (BOFF-33913): installed, runnable, and signed in to GitHub.
  */
 export async function providerReadiness(
   host: VendorCliEnv = hostEnv(),
@@ -527,6 +589,15 @@ export async function providerReadiness(
       message: `${DISPLAY} is installed at ${bin} but \`${CLI_COMMAND} --version\` failed${launch.viaBun ? " (also on the agent's Bun)" : ""}.`,
       nextStep:
         "Reinstall it with `vibe ai install copilot`. If it still fails, install Node.js 22 or newer (the Copilot CLI is a Node.js program) and press Check again.",
+    };
+  }
+  if (!copilotSignInSource(host)) {
+    return {
+      installed: true,
+      ready: false,
+      version,
+      message: `${DISPLAY} ${shortVersion(version)} is installed but not signed in to GitHub.`,
+      nextStep: SIGN_IN_STEP,
     };
   }
   return {
