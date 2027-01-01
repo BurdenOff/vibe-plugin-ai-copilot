@@ -66,17 +66,13 @@ async function sendWithFakeCli(script: string) {
 describe("copilot CLI arguments (BOFF-33913)", () => {
   it("uses the copilot CLI in prompt mode with tools gated by the permission mode", () => {
     const base = { name: "t", agentType: "copilot" };
-    expect(CLI_ARGS_FN(base, "hi")).toEqual([
-      "-p",
-      "hi",
+    expect(CLI_ARGS_FN(base)).toEqual([
       "-s",
       "--allow-all-tools",
       "--deny-tool",
       "shell",
     ]);
-    expect(CLI_ARGS_FN({ ...base, permissionMode: "plan" }, "hi")).toEqual([
-      "-p",
-      "hi",
+    expect(CLI_ARGS_FN({ ...base, permissionMode: "plan" })).toEqual([
       "-s",
       "--allow-all-tools",
       "--deny-tool",
@@ -85,12 +81,10 @@ describe("copilot CLI arguments (BOFF-33913)", () => {
       "write",
     ]);
     expect(
-      CLI_ARGS_FN(
-        { ...base, permissionMode: "fullAuto", model: "gpt-5" },
-        "hi",
-      ),
-    ).toEqual(["-p", "hi", "-s", "--model", "gpt-5", "--allow-all-tools"]);
-    expect(CLI_ARGS_FN(base, "hi")).not.toContain("explain");
+      CLI_ARGS_FN({ ...base, permissionMode: "fullAuto", model: "gpt-5" }),
+    ).toEqual(["-s", "--model", "gpt-5", "--allow-all-tools"]);
+    expect(CLI_ARGS_FN(base)).not.toContain("explain");
+    expect(CLI_ARGS_FN(base)).not.toContain("-p");
   });
 
   it("declares all three permission modes", () => {

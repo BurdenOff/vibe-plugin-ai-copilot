@@ -287,9 +287,10 @@ class ProviderImpl implements AIAgentProvider {
     this.logIngester?.append({ sessionId, type: "input", content: prompt });
 
     try {
-      const args = CLI_ARGS_FN(session.config, fullPrompt);
+      const args = CLI_ARGS_FN(session.config);
       const result = await runCliPrompt([...(await cliCommand()), ...args], {
         cwd: session.config.workingDirectory || process.cwd(),
+        stdin: fullPrompt,
         timeoutMs: PROMPT_TIMEOUT_MS,
       });
       const { stdout, stderr, exitCode } = result;
@@ -440,8 +441,10 @@ class ProviderImpl implements AIAgentProvider {
  * allowed up front; `--deny-tool` wins over `--allow-all-tools`, so plan
  * mode may read but not write or run commands, and the default mode may
  * edit files but not run shell commands.
+ * The prompt goes on stdin (see runCliPrompt), never on the command line,
+ * where every local user could read it in the process list (BOFF-36880).
  */
-export function CLI_ARGS_FN(config: AISessionConfig, prompt: string): string[] {
+export function CLI_ARGS_FN(config: AISessionConfig): string[] {
   const mode = config.permissionMode ?? "acceptEdits";
   const deny =
     mode === "plan"
@@ -449,9 +452,9 @@ export function CLI_ARGS_FN(config: AISessionConfig, prompt: string): string[] {
       : mode === "acceptEdits"
         ? ["--deny-tool", "shell"]
         : [];
+  // Without -p, a prompt piped on stdin runs in the same non-interactive
+  // prompt mode and the CLI exits when it is done.
   return [
-    "-p",
-    prompt,
     "-s",
     ...(config.model ? ["--model", config.model] : []),
     "--allow-all-tools",
